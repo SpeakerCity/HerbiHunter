@@ -1,0 +1,345 @@
+plugins {
+    id 'application'
+    id 'java'
+    id 'io.freefair.lombok' version '8.6'
+    id 'com.github.johnrengelman.shadow' version '8.1.1'
+    id 'idea'
+    id 'org.jetbrains.gradle.plugin.idea-ext' version '1.3'
+}
+
+import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
+import groovy.json.JsonOutput
+
+apply from: 'gradle/project-config.gradle'
+apply from: 'gradle/plugin-utils.gradle'
+apply from: 'gradle/plugin-version-checks.gradle'
+
+def microbotClientVersion = project.ext.getMicrobotClientVersion()
+def microbotClientPath = project.findProperty("microbotClientPath")
+
+if (!microbotClientPath && project.hasProperty("microbotClientDir")) {
+    def clientDir = file(project.findProperty("microbotClientDir"))
+    if (clientDir.isDirectory()) {
+        def match = clientDir.listFiles()?.findAll { it.name ==~ /microbot-.*\.jar/ && !it.name.contains('sources') && !it.name.contains('shaded') }
+                ?.sort { -it.lastModified() }
+                ?.first()
+        if (match) {
+            microbotClientPath = match.absolutePath
+            logger.lifecycle("🤖 Resolved local microbot client JAR: ${microbotClientPath}")
+        }
+    }
+}
+
+// Java toolchain configuration
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(project.ext.TARGET_JDK_VERSION)
+        vendor = JvmVendorSpec."${project.ext.JDK_VENDOR}"
+    }
+}
+
+idea {
+    module {
+        downloadSources = false
+    }
+    project {
+        settings {
+            delegateActions {
+                delegateBuildRunToGradle = false
+                testRunner = 'PLATFORM'
+            }
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = project.ext.TARGET_JDK_VERSION
+    options.compilerArgs.addAll([
+        '-parameters',
+        '-Xlint:none',
+        '-g'
+    ])
+
+
+    options.fork = true
+    options.forkOptions.jvmArgs = ['-Dfile.encoding=UTF-8']
+}
+
+configurations {
+    microbotRuntime {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+
+    pluginShadowClasspath {
+        extendsFrom runtimeClasspath
+        exclude group: 'net.runelite', module: 'microbot'
+    }
+
+    // Disable source downloads for all configurations and rewrite legacy coordinates
+    configureEach {
+        resolutionStrategy {
+            dependencySubstitution {
+                substitute module("com.microbot:client") using module("com.microbot:microbot:${microbotClientVersion}")
+            }
+            eachDependency { details ->
+                if (details.target.group == 'com.microbot' && details.target.name == 'microbot') {
+                    details.artifactSelection {
+                        selectArtifact(DependencyArtifact.DEFAULT_TYPE, null, null)
+                    }
+                }
+            }
+        }
+    }
+}
+
+repositories {
+    ivy {
+        name = "microbot-client-github-releases"
+        url = uri(project.ext.getGithubClientBaseUrl())
+        patternLayout {
+            artifact "[revision]/[module]-[revision].[ext]"
+            artifact "[revision]/microbot-[revision].[ext]"
+        }
+        metadataSources { artifact() }
+    }
+    mavenCentral()
+}
+
+dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
+    testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:5.10.2'
+    if (microbotClientPath) {
+        def clientFile = file(microbotClientPath)
+        if (!clientFile.exists()) {
+            throw new GradleException("microbotClientPath does not exist: ${clientFile}")
+        }
+        compileOnly files(clientFile)
+        microbotRuntime files(clientFile)
+        testImplementation files(clientFile)
+    } else {
+        compileOnly "com.microbot:microbot:${microbotClientVersion}@jar"
+        microbotRuntime "com.microbot:microbot:${microbotClientVersion}@jar"
+        testImplementation "com.microbot:microbot:${microbotClientVersion}@jar"
+    }
+
+    testImplementation 'org.mockito:mockito-core:5.11.0'
+}
+
+tasks.withType(Test).configureEach {
+    useJUnitPlatform()
+    // Efficient Walker's route tests load the full collision map; matches the Microbot client's test settings.
+    maxHeapSize = '1g'
+    forkEvery = 25
+}
+
+application {
+    // Replace this with the actual main class inside your shaded jar
+    mainClass = 'net.runelite.client.RuneLite'
+}
+
+tasks.register('runDebug', JavaExec) {
+    group = 'application'
+    description = 'Launch the Microbot client via the test entry point (Microbot.java) with pluginsToDebug populated.'
+    dependsOn 'testClasses'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'net.runelite.client.Microbot'
+}
+
+// Plugin Logic
+String pluginVersionFromPluginJson(File pluginDir) {
+    def pluginJavaFile = pluginDir.listFiles()?.find { it.name.endsWith("Plugin.java") }
+    if (pluginJavaFile == null) {
+        throw new GradleException("No *Plugin.java found in: $pluginDir")
+    }
+    def info = ext.getPluginDescriptorInfo(pluginJavaFile) as Map  // ext == project.ext
+    return info.version as String
+}
+
+// Discover and filter plugins
+afterEvaluate {
+    def microbotConfig = configurations.microbotRuntime.resolvedConfiguration
+    def microbotDependency = microbotConfig.firstLevelModuleDependencies
+            .find { it.moduleGroup == 'com.microbot' && it.moduleName == 'microbot' }
+
+    if (microbotDependency) {
+        logger.lifecycle("🤖 Microbot Client Version: ${microbotDependency.moduleVersion}")
+    } else {
+        if (microbotClientPath) {
+            logger.lifecycle("🤖 Microbot Client (local path): ${microbotClientPath}")
+        } else {
+            logger.warn("⚠️  Could not determine microbot client version")
+        }
+    }
+
+    def pluginsDir = file(project.ext.getPluginsSourcePath())
+    def allPlugins = project.ext.discoverPlugins(pluginsDir)
+    def pluginsProperty = project.findProperty("pluginList")
+    def selectedPluginNames = pluginsProperty ? pluginsProperty.split(',').collect { it.trim() } : []
+
+    def validPlugins = allPlugins.findAll { plugin ->
+        if (selectedPluginNames && !selectedPluginNames.contains(plugin.name)) {
+            logger.info("Skipping plugin: ${plugin.name}")
+            return false
+        }
+        logger.info("Processing plugin: ${plugin.name}")
+        return true
+    }
+
+    println "Detected plugins: ${allPlugins*.name}"
+    println "Processing plugins: ${validPlugins*.name}"
+
+    ext.validPlugins = validPlugins
+    ext.allPlugins = allPlugins
+
+    def pluginPublications = []
+
+    validPlugins.each { plugin ->
+        // Configure source set
+        project.ext.configurePluginSourceSet(plugin)
+
+        // Configure dependencies
+        def pluginConfigName = project.ext.configurePluginDependencies(plugin)
+
+        // Create JAR task using the configuration
+        def jarTask = tasks.register("${plugin.name}Jar", ShadowJar, project.ext.getPluginJarTaskConfig(plugin, pluginConfigName))
+
+        // Add to build dependencies
+        tasks.named("build") {
+            dependsOn(jarTask)
+        }
+
+        // Collect for publishing
+        pluginPublications << [
+            name    : plugin.name,
+            jarTask : jarTask,
+            version : pluginVersionFromPluginJson(plugin.dir)
+        ]
+    }
+
+    // Configure test source set to have access to all plugin source sets
+    def allPluginCompileTasks = []
+
+    validPlugins.each { plugin ->
+        def compileTaskName = "compile${plugin.sourceSetName.capitalize()}Java"
+
+        if (sourceSets.findByName(plugin.sourceSetName)) {
+            sourceSets.test.compileClasspath += sourceSets."${plugin.sourceSetName}".output
+            sourceSets.test.runtimeClasspath += sourceSets."${plugin.sourceSetName}".output
+
+            allPluginCompileTasks.add(compileTaskName)
+
+            dependencies.add('testRuntimeOnly', sourceSets."${plugin.sourceSetName}".output)
+            dependencies.add('testCompileOnly', sourceSets."${plugin.sourceSetName}".output)
+        }
+    }
+
+    tasks.named('compileTestJava').configure {
+        dependsOn allPluginCompileTasks
+    }
+
+    def pluginVersions = new TreeMap(validPlugins.collectEntries { plugin ->
+        [(project.ext.getPluginClassName(plugin)): pluginVersionFromPluginJson(plugin.dir)]
+    })
+    def pluginVersionsFile = layout.buildDirectory.file('plugin-versions/plugin-versions.properties')
+    def writePluginVersions = tasks.register('writePluginVersions') {
+        group = 'verification'
+        description = 'Writes the plugin versions resolved for plugins.json so tests can compare them with the compiled descriptors'
+        inputs.property('pluginVersions', pluginVersions)
+        outputs.file(pluginVersionsFile)
+        doLast {
+            def output = pluginVersionsFile.get().asFile
+            output.parentFile.mkdirs()
+            output.text = pluginVersions.collect { className, version -> "${className}=${version}\n" }.join('')
+        }
+    }
+
+    tasks.named('test').configure {
+        dependsOn allPluginCompileTasks
+        dependsOn writePluginVersions
+        inputs.file(pluginVersionsFile)
+        systemProperty 'microbot.hub.pluginVersions', pluginVersionsFile.get().asFile.absolutePath
+    }
+}
+
+tasks.register("copyPluginDocs") {
+    group = "documentation"
+    description = "Copies plugin README.md files and resources to the public directory for GitHub Pages"
+
+    doLast {
+        def publicDir = file(project.ext.getDocsOutputPath())
+        publicDir.mkdirs()
+
+        def pluginsDir = file(project.ext.getPluginsSourcePath())
+        def allPlugins = project.ext.discoverPlugins(pluginsDir)
+        def pluginsProperty = project.findProperty("pluginList")
+        def selectedPluginNames = pluginsProperty ? pluginsProperty.split(',').collect { it.trim() } : []
+
+        def validPlugins = allPlugins.findAll { plugin ->
+            if (selectedPluginNames && !selectedPluginNames.contains(plugin.name)) {
+                return false
+            }
+            return true
+        }
+
+        validPlugins.each { plugin ->
+            project.ext.copyPluginDocumentation(plugin, publicDir)
+        }
+    }
+}
+
+tasks.register('validatePluginHealth') {
+    group = 'verification'
+    description = 'Validates plugin-health.json against discovered plugins'
+    inputs.file('plugin-health.json').optional()
+
+    doLast {
+        def allPlugins = project.ext.discoverPlugins(file(project.ext.getPluginsSourcePath()))
+        def health = project.ext.readPluginHealth(file('plugin-health.json'), allPlugins.collect { it.name })
+        logger.lifecycle("plugin-health.json: ${health.size()} entr${health.size() == 1 ? 'y' : 'ies'} valid")
+    }
+}
+
+tasks.named('check') {
+    dependsOn 'validatePluginHealth'
+}
+
+// Validating JDK version when generating plugins.json is important to ensure consistent hashing :(
+tasks.register("generatePluginsJson") {
+    group = "build"
+    description = "Generates plugins.json by scanning plugin folders and hashing JARs"
+    dependsOn 'validateJdkVersion'
+
+    doLast {
+        def pluginRoot = file(project.ext.getPluginsSourcePath())
+        def outputJson = file("${project.ext.getDocsOutputPath()}/plugins.json")
+        def jarOutputDir = file("$buildDir/libs")
+
+        def allPlugins = project.ext.discoverPlugins(pluginRoot)
+        def plugins = project.ext.applyPluginHealth(project.ext.generatePluginsJsonData(allPlugins, jarOutputDir), file('plugin-health.json'), allPlugins.collect { it.name })
+
+        outputJson.parentFile.mkdirs()
+        outputJson.text = JsonOutput.prettyPrint(JsonOutput.toJson(plugins))
+        logger.info("✅ Generated plugins.json with ${plugins.size()} plugins")
+    }
+}
+
+tasks.register('validateJdkVersion') {
+    group = 'verification'
+    description = 'Validates that the correct JDK version is being used'
+
+    doLast {
+        def currentJdkVersion = System.getProperty('java.version')
+        def expectedVersion = project.ext.TARGET_JDK_VERSION
+
+        // Extract major version from full version string (e.g., "11.0.28" -> 11)
+        def majorVersion = currentJdkVersion.split('\\.')[0] as Integer
+
+        if (majorVersion != expectedVersion) {
+            logger.log(LogLevel.WARN, "❌ JDK version mismatch! Expected JDK ${expectedVersion}, but found JDK ${majorVersion} (${currentJdkVersion})")
+        } else {
+            logger.lifecycle("✅ JDK version validated: ${currentJdkVersion}")
+        }
+    }
+}
